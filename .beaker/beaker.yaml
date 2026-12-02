@@ -8,6 +8,7 @@ config_defaults:
     verifier_votes: 1
 integrations:
   opencode-multiverse:
+    agent_key: opencode-multiverse
     entrypoint: beaker_integration:integration
     package_import_root: .beaker
     source_dir: .
