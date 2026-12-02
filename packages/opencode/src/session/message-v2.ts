@@ -1238,6 +1238,7 @@ export function fromError(
           return new APIError(
             {
               message: parsed.message,
+              ...(parsed.statusCode === undefined ? {} : { statusCode: parsed.statusCode }),
               isRetryable: parsed.isRetryable,
               responseBody: parsed.responseBody,
             },

@@ -25,6 +25,10 @@ export const RETRY_INITIAL_DELAY = 2000
 export const RETRY_BACKOFF_FACTOR = 2
 export const RETRY_MAX_DELAY_NO_HEADERS = 30_000 // 30 seconds
 export const RETRY_MAX_DELAY = 2_147_483_647 // max 32-bit signed integer for setTimeout
+// MultiVerse's unified provider retry budget is 10 total attempts. Keep
+// OpenCode's source-owned session retry inside that same fixed budget instead
+// of relying on the outer two-hour turn deadline to interrupt an endless loop.
+export const RETRY_MAX_ATTEMPTS = 10
 
 function cap(ms: number) {
   return Math.min(ms, RETRY_MAX_DELAY)
@@ -56,7 +60,6 @@ export function delay(attempt: number, error?: MessageV2.APIError) {
         }
       }
 
-      return cap(RETRY_INITIAL_DELAY * Math.pow(RETRY_BACKOFF_FACTOR, attempt - 1))
     }
   }
 
@@ -174,21 +177,37 @@ function parseJSON(value: unknown) {
 export function policy(opts: {
   provider: string
   parse: (error: unknown) => Err
-  set: (input: { attempt: number; message: string; action?: Retryable["action"]; next: number }) => Effect.Effect<void>
+  set: (input: {
+    attempt: number
+    message: string
+    action?: Retryable["action"]
+    next: number
+    error: unknown
+  }) => Effect.Effect<void>
 }) {
   return Schedule.fromStepWithMetadata(
     Effect.succeed((meta: Schedule.InputMetadata<unknown>) => {
       const error = opts.parse(meta.input)
       const retry = retryable(error, opts.provider)
       if (!retry) return Cause.done(meta.attempt)
+      // `Effect.retry` re-fails with meta.input when its schedule completes,
+      // so stopping here preserves the final provider error verbatim for the
+      // processor's MessageV2.fromError conversion.
+      if (meta.attempt >= RETRY_MAX_ATTEMPTS) return Cause.done(meta.attempt)
+      const wait = delay(meta.attempt, MessageV2.APIError.isInstance(error) ? error : undefined)
+      // Respect provider Retry-After instructions without letting one sleep
+      // consume the outer turn deadline. A longer instruction is returned as
+      // the original terminal APIError; it is never shortened into an early
+      // retry against the provider's direction.
+      if (wait > RETRY_MAX_DELAY_NO_HEADERS) return Cause.done(meta.attempt)
       return Effect.gen(function* () {
-        const wait = delay(meta.attempt, MessageV2.APIError.isInstance(error) ? error : undefined)
         const now = yield* Clock.currentTimeMillis
         yield* opts.set({
           attempt: meta.attempt,
           message: retry.message,
           action: retry.action,
           next: now + wait,
+          error: meta.input,
         })
         return [meta.attempt, Duration.millis(wait)] as [number, Duration.Duration]
       })

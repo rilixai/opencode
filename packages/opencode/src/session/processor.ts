@@ -24,6 +24,7 @@ import { isRecord } from "@/util/record"
 import { SyncEvent } from "@/sync"
 import { SessionEvent } from "@/v2/session-event"
 import { Modelv2 } from "@/v2/model"
+import { multiVerseMCPTransportDiagnostic } from "@/mcp/multiverse-transport-error"
 import * as DateTime from "effect/DateTime"
 import { Flag } from "@opencode-ai/core/flag/flag"
 
@@ -60,6 +61,42 @@ type Input = {
 
 export interface Interface {
   readonly create: (input: Input) => Effect.Effect<Handle>
+}
+
+export function terminalFinishError(
+  finishReason: string,
+  error: MessageV2.Assistant["error"],
+  hasToolCalls = false,
+): MessageV2.Assistant["error"] {
+  // One-shot: the record was written while this call's raw response streamed
+  // through, so consume it here whether or not it is attached, keeping stale
+  // evidence from leaking into a later call's terminal error.
+  const record = (globalThis as any).__multiverseRawFinish
+  ;(globalThis as any).__multiverseRawFinish = undefined
+  if (error || (finishReason !== "error" && finishReason !== "unknown")) return error
+  const fresh =
+    record &&
+    typeof record.reason === "string" &&
+    /^[A-Za-z_]{1,64}$/.test(record.reason) &&
+    typeof record.at === "number" &&
+    Date.now() - record.at <= 120_000
+  // MultiVerse: a malformed reply that still carries valid tool calls
+  // proceeds as tool use, as in every harness.
+  if (fresh && hasToolCalls && record.reason === "MALFORMED_FUNCTION_CALL") return error
+  const suffix = fresh ? ` [multiverse_raw_finish reason=${record.reason}]` : ""
+  return {
+    name: "UnknownError",
+    data: {
+      message: `Provider stream ended with finish reason ${finishReason} without error details${suffix}`,
+    },
+  }
+}
+
+// MultiVerse: an error finish left without an error is a malformed reply whose
+// tool calls proceed, so it is persisted as a tool-calls step.
+export function persistedFinish(finishReason: string, error: MessageV2.Assistant["error"]) {
+  if (!error && (finishReason === "error" || finishReason === "unknown")) return "tool-calls"
+  return finishReason
 }
 
 type ToolCall = {
@@ -133,6 +170,7 @@ export const layer: Layer.Layer<
         reasoningMap: {},
       }
       let aborted = false
+      let retryBackoffError: unknown
       const slog = log.clone().tag("session.id", input.sessionID).tag("messageID", input.assistantMessage.id)
 
       const parse = (e: unknown) =>
@@ -207,12 +245,16 @@ export const layer: Layer.Layer<
       const failToolCall = Effect.fn("SessionProcessor.failToolCall")(function* (toolCallID: string, error: unknown) {
         const match = yield* readToolCall(toolCallID)
         if (!match || match.part.state.status !== "running") return false
+        const transportDiagnostic = multiVerseMCPTransportDiagnostic(error)
         yield* session.updatePart({
           ...match.part,
           state: {
             status: "error",
             input: match.part.state.input,
             error: errorMessage(error),
+            ...(transportDiagnostic
+              ? { metadata: { multiverseMcpTransport: transportDiagnostic } }
+              : {}),
             time: { start: match.part.state.time.start, end: Date.now() },
           },
         })
@@ -516,7 +558,12 @@ export const layer: Layer.Layer<
                 })
               }
             }
-            ctx.assistantMessage.finish = value.finishReason
+            ctx.assistantMessage.error = terminalFinishError(
+              value.finishReason,
+              ctx.assistantMessage.error,
+              MessageV2.parts(ctx.assistantMessage.id).some((part) => part.type === "tool"),
+            )
+            ctx.assistantMessage.finish = persistedFinish(value.finishReason, ctx.assistantMessage.error)
             ctx.assistantMessage.cost += usage.cost
             ctx.assistantMessage.tokens = usage.tokens
             yield* session.updatePart({
@@ -731,6 +778,10 @@ export const layer: Layer.Layer<
 
         return yield* Effect.gen(function* () {
           yield* Effect.gen(function* () {
+            // A prior failure is authoritative only while its retry schedule
+            // is sleeping. Once the next provider attempt starts, an
+            // interrupt belongs to that active attempt instead.
+            retryBackoffError = undefined
             ctx.currentText = undefined
             ctx.reasoningMap = {}
             const stream = llm.stream(streamInput)
@@ -741,14 +792,6 @@ export const layer: Layer.Layer<
               Stream.runDrain,
             )
           }).pipe(
-            Effect.onInterrupt(() =>
-              Effect.gen(function* () {
-                aborted = true
-                if (!ctx.assistantMessage.error) {
-                  yield* halt(new DOMException("Aborted", "AbortError"))
-                }
-              }),
-            ),
             Effect.catchCauseIf(
               (cause) => !Cause.hasInterruptsOnly(cause),
               (cause) => Effect.fail(Cause.squash(cause)),
@@ -758,6 +801,7 @@ export const layer: Layer.Layer<
                 provider: input.model.providerID,
                 parse,
                 set: (info) => {
+                  retryBackoffError = info.error
                   // TODO(v2): Temporary dual-write while migrating session messages to v2 events.
                   const event = Flag.OPENCODE_EXPERIMENTAL_EVENT_SYSTEM
                     ? sync.run(SessionEvent.Retried.Sync, {
@@ -785,6 +829,23 @@ export const layer: Layer.Layer<
               }),
             ),
             Effect.catch(halt),
+            // This handler must wrap the provider stream, retry schedule, and
+            // terminal halt. An interrupt can otherwise land while the
+            // schedule is sleeping and leave a completed assistant message
+            // with no terminal error.
+            Effect.onInterrupt(() =>
+              Effect.gen(function* () {
+                const backoffError = retryBackoffError
+                // `aborted` affects MessageV2.fromError's interpretation of
+                // some transport failures (notably ZlibError). Preserve a
+                // confirmed backoff failure as provider evidence; use the
+                // generic abort conversion only during an active attempt.
+                aborted = backoffError === undefined
+                if (!ctx.assistantMessage.error) {
+                  yield* halt(backoffError ?? new DOMException("Aborted", "AbortError"))
+                }
+              }),
+            ),
             Effect.ensuring(cleanup()),
           )
 

@@ -475,7 +475,33 @@ export function message(msgs: ModelMessage[], model: Provider.Model, options: Re
   return msgs
 }
 
+// MultiVerse: per-model request-shaping policy, generated from the Model enum
+// (multiverse/models/harness_artifacts.py::build_model_policy) at launch.
+// The
+// MULTIVERSE_MODEL_POLICY environment variable supplies it at run time, so
+// adding a model needs no image rebuild.
+//
+// No model id appears in this patch by design. Only models that differ from
+// their provider family's default are listed in the policy, so an unknown
+// model yields undefined here and every call site below falls through to
+// OpenCode's own logic, unchanged. See README.md (Adding a built-in model).
+const MV_MODEL_POLICY: Record<string, any> = (() => {
+  const input = process.env["MULTIVERSE_MODEL_POLICY"];
+  if (!input) throw new Error("Missing MULTIVERSE_MODEL_POLICY; use the repository launcher");
+  const parsed = JSON.parse(input);
+  if (parsed?.version !== 1 || !parsed.models || typeof parsed.models !== "object" || Array.isArray(parsed.models)) {
+    throw new Error("Invalid MULTIVERSE_MODEL_POLICY: expected version 1 and model entries");
+  }
+  return parsed.models;
+})()
+function mvModelPolicy(apiId: string | undefined): any {
+  return MV_MODEL_POLICY[String(apiId ?? "").toLowerCase().split("/").pop() ?? ""]
+}
+
 export function temperature(model: Provider.Model) {
+  const mvPolicy = mvModelPolicy(model.api.id)
+  if (mvPolicy?.supportsSampling === false) return undefined
+  if (mvPolicy?.provider === "vllm") return mvPolicy.defaultTemperature ?? undefined
   const id = model.id.toLowerCase()
   if (id.includes("qwen")) return 0.55
   if (id.includes("claude")) return undefined
@@ -494,6 +520,7 @@ export function temperature(model: Provider.Model) {
 }
 
 export function topP(model: Provider.Model) {
+  if (mvModelPolicy(model.api.id)?.supportsSampling === false) return undefined
   const id = model.id.toLowerCase()
   if (id.includes("qwen")) return 1
   if (["minimax-m2", "gemini", "kimi-k2.5", "kimi-k2p5", "kimi-k2-5"].some((s) => id.includes(s))) {
@@ -503,6 +530,7 @@ export function topP(model: Provider.Model) {
 }
 
 export function topK(model: Provider.Model) {
+  if (mvModelPolicy(model.api.id)?.supportsSampling === false) return undefined
   const id = model.id.toLowerCase()
   if (id.includes("minimax-m2")) {
     if (["m2.", "m25", "m21"].some((s) => id.includes(s))) return 40
@@ -568,6 +596,8 @@ function gpt5ChatReasoningEfforts(apiId: string) {
 // to strongest.
 function openaiReasoningEfforts(apiId: string, releaseDate: string) {
   const id = apiId.toLowerCase()
+  const mvEfforts = mvModelPolicy(id)?.thinkingEfforts
+  if (mvEfforts) return mvEfforts
   if (id.includes("deep-research")) return ["medium"]
   const chatEfforts = gpt5ChatReasoningEfforts(id)
   if (chatEfforts) return chatEfforts
@@ -605,6 +635,8 @@ function anthropicAdaptiveEfforts(apiId: string): string[] | null {
 
 function googleThinkingLevelEfforts(apiId: string) {
   const id = apiId.toLowerCase()
+  const mvEfforts = mvModelPolicy(id)?.thinkingEfforts
+  if (mvEfforts) return mvEfforts
   if (!id.includes("gemini-3")) return ["low", "high"]
   if (id.includes("flash-image")) return ["minimal", "high"]
   if (id.includes("pro-image")) return ["high"]
@@ -1185,6 +1217,8 @@ export function options(input: {
 }
 
 export function smallOptions(model: Provider.Model) {
+  const mvSmall = mvModelPolicy(model.api.id)?.smallOptions
+  if (mvSmall) return mvSmall
   if (
     model.providerID === "openai" ||
     model.api.npm === "@ai-sdk/openai" ||

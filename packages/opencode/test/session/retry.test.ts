@@ -2,7 +2,8 @@ import { describe, expect, test } from "bun:test"
 import type { NamedError } from "@opencode-ai/core/util/error"
 import { APICallError } from "ai"
 import { setTimeout as sleep } from "node:timers/promises"
-import { Effect, Layer, Schedule } from "effect"
+import { Clock, Effect, Fiber, Layer, Schedule } from "effect"
+import * as TestClock from "effect/testing/TestClock"
 import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
 import { SessionRetry } from "../../src/session/retry"
 import { MessageV2 } from "../../src/session/message-v2"
@@ -28,6 +29,36 @@ function apiError(headers?: Record<string, string>): MessageV2.APIError {
 
 function wrap(message: unknown): ReturnType<NamedError["toObject"]> {
   return { name: "", data: { message } }
+}
+
+function exhaustPolicy(error: MessageV2.APIError) {
+  return Effect.gen(function* () {
+    let attempts = 0
+    let updates = 0
+    const terminal = yield* Effect.suspend(() => {
+      attempts++
+      return Effect.fail(error)
+    })
+      .pipe(
+        Effect.retry(
+          SessionRetry.policy({
+            provider: "test",
+            parse: (value) => MessageV2.APIError.Schema.parse(value),
+            set: () => Effect.sync(() => updates++),
+          }),
+        ),
+        Effect.flip,
+        Effect.forkChild,
+      )
+
+    for (let expected = 1; expected < SessionRetry.RETRY_MAX_ATTEMPTS; expected++) {
+      while (updates < expected) yield* Effect.yieldNow
+      yield* TestClock.adjust(`${SessionRetry.delay(expected, error)} millis`)
+    }
+
+    const observed = yield* Fiber.join(terminal)
+    return { attempts, updates, observed }
+  })
 }
 
 describe("session.retry.delay", () => {
@@ -69,6 +100,13 @@ describe("session.retry.delay", () => {
     const pastDate = new Date(Date.now() - 5000).toUTCString()
     const error = apiError({ "retry-after": pastDate })
     expect(SessionRetry.delay(1, error)).toBe(2000)
+  })
+
+  test("caps empty and unrelated response headers like no-header backoff", () => {
+    expect(SessionRetry.delay(10, apiError({}))).toBe(SessionRetry.RETRY_MAX_DELAY_NO_HEADERS)
+    expect(SessionRetry.delay(10, apiError({ "x-request-id": "request-1" }))).toBe(
+      SessionRetry.RETRY_MAX_DELAY_NO_HEADERS,
+    )
   })
 
   test("uses retry-after values even when exceeding 10 minutes with headers", () => {
@@ -115,6 +153,139 @@ describe("session.retry.delay", () => {
       }),
     ),
   )
+
+  test("policy stops at the fixed attempt budget and preserves the final APIError", async () => {
+    const error = MessageV2.APIError.Schema.parse(
+      new MessageV2.APIError({
+        message: "final provider failure",
+        statusCode: 429,
+        isRetryable: true,
+        responseHeaders: { "retry-after-ms": "0" },
+      }).toObject(),
+    )
+    let attempts = 0
+    const retryErrors: unknown[] = []
+    const observed = await Effect.runPromise(
+      Effect.suspend(() => {
+        attempts++
+        return Effect.fail(error)
+      }).pipe(
+        Effect.retry(
+          SessionRetry.policy({
+            provider: "test",
+            parse: (value) => MessageV2.APIError.Schema.parse(value),
+            set: (info) => Effect.sync(() => retryErrors.push(info.error)),
+          }),
+        ),
+        Effect.flip,
+      ),
+    )
+
+    expect(attempts).toBe(SessionRetry.RETRY_MAX_ATTEMPTS)
+    expect(retryErrors).toHaveLength(SessionRetry.RETRY_MAX_ATTEMPTS - 1)
+    expect(retryErrors.every((value) => value === error)).toBe(true)
+    expect(observed).toBe(error)
+    expect(observed.data.statusCode).toBe(429)
+    expect(observed.data.isRetryable).toBe(error.data.isRetryable)
+  })
+
+  test("policy permits success on the tenth and final attempt", async () => {
+    const error = apiError({ "retry-after-ms": "0" })
+    let attempts = 0
+    let updates = 0
+    const observed = await Effect.runPromise(
+      Effect.suspend(() => {
+        attempts++
+        if (attempts < SessionRetry.RETRY_MAX_ATTEMPTS) return Effect.fail(error)
+        return Effect.succeed("attempt ten succeeded")
+      }).pipe(
+        Effect.retry(
+          SessionRetry.policy({
+            provider: "test",
+            parse: (value) => MessageV2.APIError.Schema.parse(value),
+            set: () => Effect.sync(() => updates++),
+          }),
+        ),
+      ),
+    )
+
+    expect(observed).toBe("attempt ten succeeded")
+    expect(attempts).toBe(SessionRetry.RETRY_MAX_ATTEMPTS)
+    expect(updates).toBe(SessionRetry.RETRY_MAX_ATTEMPTS - 1)
+  })
+
+  it.effect("policy uses all ten attempts with empty response headers", () =>
+    Effect.gen(function* () {
+      const error = apiError({})
+      const result = yield* exhaustPolicy(error)
+
+      expect(result.attempts).toBe(SessionRetry.RETRY_MAX_ATTEMPTS)
+      expect(result.updates).toBe(SessionRetry.RETRY_MAX_ATTEMPTS - 1)
+      expect(result.observed).toBe(error)
+    }),
+  )
+
+  it.effect("policy uses all ten attempts with unrelated response headers", () =>
+    Effect.gen(function* () {
+      const error = apiError({ "x-request-id": "request-1" })
+      const result = yield* exhaustPolicy(error)
+
+      expect(result.attempts).toBe(SessionRetry.RETRY_MAX_ATTEMPTS)
+      expect(result.updates).toBe(SessionRetry.RETRY_MAX_ATTEMPTS - 1)
+      expect(result.observed).toBe(error)
+    }),
+  )
+
+  it.effect("policy honors a Retry-After at the 30 second boundary", () =>
+    Effect.gen(function* () {
+      const error = apiError({ "retry-after-ms": "30000" })
+      const updates: { next: number; error: unknown }[] = []
+      const before = yield* Clock.currentTimeMillis
+      const step = yield* Schedule.toStepWithMetadata(
+        SessionRetry.policy({
+          provider: "test",
+          parse: (value) => MessageV2.APIError.Schema.parse(value),
+          set: (info) => Effect.sync(() => updates.push({ next: info.next, error: info.error })),
+        }),
+      )
+
+      const stepping = yield* step(error).pipe(Effect.forkChild)
+      yield* Effect.yieldNow
+      yield* TestClock.adjust("30 seconds")
+      yield* Fiber.join(stepping)
+
+      expect(updates).toHaveLength(1)
+      expect(updates[0].error).toBe(error)
+      expect(updates[0].next - before).toBeGreaterThanOrEqual(30_000)
+      expect(updates[0].next - before).toBeLessThan(30_500)
+    }),
+  )
+
+  test("policy returns Retry-After above 30 seconds without another call", async () => {
+    const error = apiError({ "retry-after-ms": "30001" })
+    let attempts = 0
+    let updates = 0
+    const observed = await Effect.runPromise(
+      Effect.suspend(() => {
+        attempts++
+        return Effect.fail(error)
+      }).pipe(
+        Effect.retry(
+          SessionRetry.policy({
+            provider: "test",
+            parse: (value) => MessageV2.APIError.Schema.parse(value),
+            set: () => Effect.sync(() => updates++),
+          }),
+        ),
+        Effect.flip,
+      ),
+    )
+
+    expect(attempts).toBe(1)
+    expect(updates).toBe(0)
+    expect(observed).toBe(error)
+    expect(observed.data.isRetryable).toBe(true)
+  })
 })
 
 describe("session.retry.retryable", () => {

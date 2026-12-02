@@ -56,7 +56,7 @@ export const layer = Layer.effect(
             `  Workspace root folder: ${ctx.worktree}`,
             `  Is directory a git repo: ${ctx.project.vcs === "git" ? "yes" : "no"}`,
             `  Platform: ${process.platform}`,
-            `  Today's date: ${new Date().toDateString()}`,
+            `  Today's date: ${process.env.MULTIVERSE_OPENCODE_TASK_DATE || new Date().toDateString()}`,
             `</env>`,
           ].join("\n"),
         ]

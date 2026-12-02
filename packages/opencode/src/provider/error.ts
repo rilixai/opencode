@@ -111,9 +111,20 @@ export type ParsedStreamError =
   | {
       type: "api_error"
       message: string
+      statusCode?: number
       isRetryable: boolean
       responseBody: string
     }
+
+function streamStatusCode(input: unknown) {
+  const value = typeof input === "string" && /^\d{3}$/.test(input) ? Number(input) : input
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 100 || value > 599) return
+  return value
+}
+
+function isRetryableStatusCode(statusCode: number) {
+  return statusCode === 408 || statusCode === 409 || statusCode === 429 || statusCode >= 500
+}
 
 export function parseStreamError(input: unknown): ParsedStreamError | undefined {
   const raw = json(input)
@@ -121,9 +132,20 @@ export function parseStreamError(input: unknown): ParsedStreamError | undefined 
   if (!body) return
 
   const responseBody = JSON.stringify(body)
-  if (body.type !== "error") return
+  const wrapped = body.type === "error" ? json(body.error) : undefined
+  if (!wrapped) {
+    const statusCode = streamStatusCode(body.code)
+    if (statusCode === undefined || typeof body.message !== "string") return
+    return {
+      type: "api_error",
+      message: body.message,
+      statusCode,
+      isRetryable: isRetryableStatusCode(statusCode),
+      responseBody,
+    }
+  }
 
-  switch (body?.error?.code) {
+  switch (wrapped.code) {
     case "context_length_exceeded":
       return {
         type: "context_overflow",
@@ -147,7 +169,7 @@ export function parseStreamError(input: unknown): ParsedStreamError | undefined 
     case "invalid_prompt":
       return {
         type: "api_error",
-        message: typeof body?.error?.message === "string" ? body?.error?.message : "Invalid prompt.",
+        message: typeof wrapped.message === "string" ? wrapped.message : "Invalid prompt.",
         isRetryable: false,
         responseBody,
       }
@@ -155,7 +177,7 @@ export function parseStreamError(input: unknown): ParsedStreamError | undefined 
     case "server_error":
       return {
         type: "api_error",
-        message: typeof body?.error?.message === "string" ? body?.error?.message : "Server error.",
+        message: typeof wrapped.message === "string" ? wrapped.message : "Server error.",
         isRetryable: true,
         responseBody,
       }

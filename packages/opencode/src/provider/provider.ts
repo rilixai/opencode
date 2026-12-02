@@ -38,6 +38,52 @@ function shouldUseCopilotResponsesApi(modelID: string): boolean {
   return Number(match[1]) >= 5 && !modelID.startsWith("gpt-5-mini")
 }
 
+// MultiVerse raw-finish evidence: the AI SDK collapses abnormal Google finish
+// reasons (e.g. MALFORMED_FUNCTION_CALL) to a bare mapped "error" before the
+// session processor sees them. Scan the raw response stream as it passes
+// through and record the last abnormal raw finishReason so the processor can
+// attach it to the terminal error it synthesizes for the same call. Recording
+// happens while the chunk is forwarded, so it is ordered strictly before the
+// SDK finishes consuming the stream.
+const MULTIVERSE_RAW_FINISH_HOSTS = ["generativelanguage.googleapis.com"]
+const MULTIVERSE_RAW_FINISH_PATTERN = /"finishReason"\s*:\s*"([A-Za-z_]{1,64})"/g
+
+export function multiverseScanRawFinish(res: Response, url: string): Response {
+  try {
+    if (!res.body) return res
+    if (!MULTIVERSE_RAW_FINISH_HOSTS.some((host) => url.includes(host))) return res
+    let carry = ""
+    const decoder = new TextDecoder()
+    const scan = new TransformStream<Uint8Array, Uint8Array>({
+      transform(chunk, ctrl) {
+        ctrl.enqueue(chunk)
+        try {
+          carry = (carry + decoder.decode(chunk, { stream: true })).slice(-16384)
+          MULTIVERSE_RAW_FINISH_PATTERN.lastIndex = 0
+          let match
+          while ((match = MULTIVERSE_RAW_FINISH_PATTERN.exec(carry)) !== null) {
+            const reason = match[1]
+            const consumed = match.index + match[0].length
+            if (reason !== "STOP") {
+              ;(globalThis as any).__multiverseRawFinish = { reason, at: Date.now() }
+              console.error("[multiverse-raw-finish] " + JSON.stringify({ url, reason }))
+            }
+            carry = carry.slice(consumed)
+            MULTIVERSE_RAW_FINISH_PATTERN.lastIndex = 0
+          }
+        } catch {}
+      },
+    })
+    return new Response(res.body.pipeThrough(scan), {
+      headers: new Headers(res.headers),
+      status: res.status,
+      statusText: res.statusText,
+    })
+  } catch {
+    return res
+  }
+}
+
 function wrapSSE(res: Response, ms: number, ctl: AbortController) {
   if (typeof ms !== "number" || ms <= 0) return res
   if (!res.body) return res
@@ -1512,11 +1558,15 @@ const layer: Layer.Layer<
             }
           }
 
-          const res = await fetchFn(input, {
+          const rawRes = await fetchFn(input, {
             ...opts,
             // @ts-ignore see here: https://github.com/oven-sh/bun/issues/16682
             timeout: false,
           })
+          const res = multiverseScanRawFinish(
+            rawRes,
+            String(typeof input === "object" && input !== null && "url" in input ? (input as any).url : input),
+          )
 
           if (!chunkAbortCtl) return res
           return wrapSSE(res, chunkTimeout, chunkAbortCtl)

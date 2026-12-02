@@ -540,7 +540,8 @@ NOTE: At any point in time through this workflow you should feel free to ask the
               return output
             }),
           )
-        tools[key] = item
+        // OpenAI Responses normalizes omitted-strict function schemas; keep MCP tools non-strict.
+        tools[key] = input.model.api.npm === "@ai-sdk/openai" ? { ...item, strict: false } : item
       }
 
       return tools

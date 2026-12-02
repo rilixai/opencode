@@ -143,7 +143,21 @@ const allTargets: {
   },
 ]
 
-const targets = singleFlag
+const targetFlag = process.argv.find((arg) => arg.startsWith("--target="))?.slice("--target=".length)
+const targetName = (item: (typeof allTargets)[number]) =>
+  [
+    pkg.name,
+    item.os === "win32" ? "windows" : item.os,
+    item.arch,
+    item.avx2 === false ? "baseline" : undefined,
+    item.abi === undefined ? undefined : item.abi,
+  ]
+    .filter(Boolean)
+    .join("-")
+
+const targets = targetFlag
+  ? allTargets.filter((item) => targetName(item) === targetFlag)
+  : singleFlag
   ? allTargets.filter((item) => {
       if (item.os !== process.platform || item.arch !== process.arch) {
         return false
@@ -163,6 +177,9 @@ const targets = singleFlag
       return true
     })
   : allTargets
+if (targetFlag && targets.length !== 1) {
+  throw new Error(`Unknown or ambiguous build target: ${targetFlag}`)
+}
 
 await $`rm -rf dist`
 
@@ -172,16 +189,7 @@ if (!skipInstall) {
   await $`bun install --os="*" --cpu="*" @parcel/watcher@${pkg.dependencies["@parcel/watcher"]}`
 }
 for (const item of targets) {
-  const name = [
-    pkg.name,
-    // changing to win32 flags npm for some reason
-    item.os === "win32" ? "windows" : item.os,
-    item.arch,
-    item.avx2 === false ? "baseline" : undefined,
-    item.abi === undefined ? undefined : item.abi,
-  ]
-    .filter(Boolean)
-    .join("-")
+  const name = targetName(item)
   console.log(`building ${name}`)
   await $`mkdir -p dist/${name}/bin`
 

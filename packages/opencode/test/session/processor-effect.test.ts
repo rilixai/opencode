@@ -25,6 +25,9 @@ import { provideTmpdirServer } from "../fixture/fixture"
 import { testEffect } from "../lib/effect"
 import { raw, reply, TestLLMServer } from "../lib/llm-server"
 import { SyncEvent } from "@/sync"
+import { tool } from "ai"
+import z from "zod"
+import { MultiVerseMCPTransportError } from "@/mcp/multiverse-transport-error"
 
 void Log.init({ print: false })
 
@@ -183,6 +186,70 @@ const boot = Effect.fn("test.boot")(function* () {
   return { processors, session, provider }
 })
 
+it.live("session.processor persists MultiVerse MCP transport diagnostics", () =>
+  provideTmpdirServer(
+    ({ dir, llm }) =>
+      Effect.gen(function* () {
+        const { processors, session, provider } = yield* boot()
+        yield* llm.push(reply().tool("remote", {}).stop())
+
+        const chat = yield* session.create({})
+        const parent = yield* user(chat.id, "call the remote tool")
+        const msg = yield* assistant(chat.id, parent.id, path.resolve(dir))
+        const mdl = yield* provider.getModel(ref.providerID, ref.modelID)
+        const handle = yield* processors.create({
+          assistantMessage: msg,
+          sessionID: chat.id,
+          model: mdl,
+        })
+
+        const value = yield* handle.process({
+          user: {
+            id: parent.id,
+            sessionID: chat.id,
+            role: "user",
+            time: parent.time,
+            agent: parent.agent,
+            model: { providerID: ref.providerID, modelID: ref.modelID },
+          } satisfies MessageV2.User,
+          sessionID: chat.id,
+          model: mdl,
+          agent: agent(),
+          system: [],
+          messages: [{ role: "user", content: "call the remote tool" }],
+          tools: {
+            remote: tool({
+              description: "A remote tool",
+              inputSchema: z.object({}),
+              execute: async () => {
+                throw new MultiVerseMCPTransportError(
+                  Object.assign(new Error("private"), { code: "ECONNRESET" }),
+                )
+              },
+            }),
+          },
+        })
+
+        const part = MessageV2.parts(msg.id).find(
+          (item): item is MessageV2.ToolPart => item.type === "tool",
+        )
+        expect(value).toBe("continue")
+        expect(part?.state.status).toBe("error")
+        if (part?.state.status !== "error") return
+        expect(part.state.metadata).toEqual({
+          multiverseMcpTransport: {
+            version: 2,
+            outcome: "rejected",
+            category: "connection",
+            cause: "Error",
+            code: "ECONNRESET",
+          },
+        })
+      }),
+    { git: true, config: (url) => providerCfg(url) },
+  ),
+)
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -319,6 +386,104 @@ it.live("session.processor effect tests preserve text start time", () =>
       }),
     { git: true, config: (url) => providerCfg(url) },
   ),
+)
+
+it.live("session.processor attaches one-shot raw finish evidence to synthesized terminal errors", () =>
+  Effect.sync(() => {
+    ;(globalThis as any).__multiverseRawFinish = { reason: "MALFORMED_FUNCTION_CALL", at: Date.now() }
+    expect(SessionProcessor.terminalFinishError("error", undefined)).toEqual({
+      name: "UnknownError",
+      data: {
+        message:
+          "Provider stream ended with finish reason error without error details [multiverse_raw_finish reason=MALFORMED_FUNCTION_CALL]",
+      },
+    })
+
+    expect(SessionProcessor.terminalFinishError("error", undefined)).toEqual({
+      name: "UnknownError",
+      data: { message: "Provider stream ended with finish reason error without error details" },
+    })
+
+    ;(globalThis as any).__multiverseRawFinish = { reason: "MALFORMED_FUNCTION_CALL", at: Date.now() - 600_000 }
+    expect(SessionProcessor.terminalFinishError("error", undefined)).toEqual({
+      name: "UnknownError",
+      data: { message: "Provider stream ended with finish reason error without error details" },
+    })
+
+    ;(globalThis as any).__multiverseRawFinish = { reason: "bad reason!", at: Date.now() }
+    expect(SessionProcessor.terminalFinishError("error", undefined)).toEqual({
+      name: "UnknownError",
+      data: { message: "Provider stream ended with finish reason error without error details" },
+    })
+
+    ;(globalThis as any).__multiverseRawFinish = { reason: "MALFORMED_FUNCTION_CALL", at: Date.now() }
+    expect(SessionProcessor.terminalFinishError("stop", undefined)).toBeUndefined()
+    expect(SessionProcessor.terminalFinishError("error", undefined)).toEqual({
+      name: "UnknownError",
+      data: { message: "Provider stream ended with finish reason error without error details" },
+    })
+
+    const existing: MessageV2.Assistant["error"] = {
+      name: "UnknownError",
+      data: { message: "original evidence" },
+    }
+    ;(globalThis as any).__multiverseRawFinish = { reason: "MALFORMED_FUNCTION_CALL", at: Date.now() }
+    expect(SessionProcessor.terminalFinishError("error", existing)).toBe(existing)
+    expect(SessionProcessor.terminalFinishError("error", undefined)).toEqual({
+      name: "UnknownError",
+      data: { message: "Provider stream ended with finish reason error without error details" },
+    })
+  }),
+)
+
+it.live("session.processor lets raw finish evidence of a malformed reply with tool calls proceed", () =>
+  Effect.sync(() => {
+    const set = (reason: string) => ((globalThis as any).__multiverseRawFinish = { reason, at: Date.now() })
+
+    // Valid tool calls in a malformed reply run as tool use.
+    set("MALFORMED_FUNCTION_CALL")
+    expect(SessionProcessor.terminalFinishError("error", undefined, true)).toBeUndefined()
+    expect(SessionProcessor.persistedFinish("error", undefined)).toBe("tool-calls")
+
+    // Without tool calls, or for another raw reason, the step stays a terminal error.
+    set("MALFORMED_FUNCTION_CALL")
+    expect(SessionProcessor.terminalFinishError("error", undefined, false)?.data.message).toContain(
+      "[multiverse_raw_finish reason=MALFORMED_FUNCTION_CALL]",
+    )
+    set("SAFETY")
+    expect(SessionProcessor.terminalFinishError("error", undefined, true)?.data.message).toContain(
+      "[multiverse_raw_finish reason=SAFETY]",
+    )
+    expect(SessionProcessor.terminalFinishError("error", undefined, true)).toEqual({
+      name: "UnknownError",
+      data: { message: "Provider stream ended with finish reason error without error details" },
+    })
+
+    // A step with an error, or with an ordinary finish, keeps its finish.
+    const error = SessionProcessor.terminalFinishError("error", undefined, false)
+    expect(SessionProcessor.persistedFinish("error", error)).toBe("error")
+    expect(SessionProcessor.persistedFinish("stop", undefined)).toBe("stop")
+  }),
+)
+
+it.live("session.processor retains evidence for terminal error finish reasons", () =>
+  Effect.sync(() => {
+    for (const finishReason of ["error", "unknown"]) {
+      expect(SessionProcessor.terminalFinishError(finishReason, undefined)).toEqual({
+        name: "UnknownError",
+        data: {
+          message: `Provider stream ended with finish reason ${finishReason} without error details`,
+        },
+      })
+    }
+
+    const existing: MessageV2.Assistant["error"] = {
+      name: "UnknownError",
+      data: { message: "original evidence" },
+    }
+    expect(SessionProcessor.terminalFinishError("error", existing)).toBe(existing)
+    expect(SessionProcessor.terminalFinishError("stop", undefined)).toBeUndefined()
+  }),
 )
 
 it.live("session.processor effect tests stop after token overflow requests compaction", () =>
@@ -782,6 +947,148 @@ it.live("session.processor effect tests record aborted errors and idle state", (
         }
         expect(state).toMatchObject({ type: "idle" })
         expect(errs).toContain("MessageAbortedError")
+      }),
+    { git: true, config: (url) => providerCfg(url) },
+  ),
+)
+
+it.live("session.processor effect tests record aborts during retry backoff", () =>
+  provideTmpdirServer(
+    ({ dir, llm }) =>
+      Effect.gen(function* () {
+        const { processors, session, provider } = yield* boot()
+        const sts = yield* SessionStatus.Service
+
+        // A 503 enters SessionRetry's two-second first backoff. Interrupting
+        // after the first call therefore exercises the schedule, not an
+        // in-flight provider request.
+        yield* llm.error(503, { error: "retry later" })
+
+        const chat = yield* session.create({})
+        const parent = yield* user(chat.id, "abort retry")
+        const msg = yield* assistant(chat.id, parent.id, path.resolve(dir))
+        const mdl = yield* provider.getModel(ref.providerID, ref.modelID)
+        const handle = yield* processors.create({
+          assistantMessage: msg,
+          sessionID: chat.id,
+          model: mdl,
+        })
+
+        const run = yield* handle
+          .process({
+            user: {
+              id: parent.id,
+              sessionID: chat.id,
+              role: "user",
+              time: parent.time,
+              agent: parent.agent,
+              model: { providerID: ref.providerID, modelID: ref.modelID },
+            } satisfies MessageV2.User,
+            sessionID: chat.id,
+            model: mdl,
+            agent: agent(),
+            system: [],
+            messages: [{ role: "user", content: "abort retry" }],
+            tools: {},
+          })
+          .pipe(Effect.forkChild)
+
+        yield* llm.wait(1)
+        let enteredRetryBackoff = false
+        for (let poll = 0; poll < 100; poll++) {
+          const current = yield* sts.get(chat.id)
+          if (current.type === "retry") {
+            enteredRetryBackoff = true
+            break
+          }
+          yield* Effect.sleep("10 millis")
+        }
+        expect(enteredRetryBackoff).toBe(true)
+        yield* Fiber.interrupt(run)
+
+        const exit = yield* Fiber.await(run)
+        const stored = MessageV2.get({ sessionID: chat.id, messageID: msg.id })
+        const state = yield* sts.get(chat.id)
+
+        expect(Exit.isFailure(exit)).toBe(true)
+        if (Exit.isFailure(exit)) {
+          expect(Cause.hasInterruptsOnly(exit.cause)).toBe(true)
+        }
+        expect(yield* llm.calls).toBe(1)
+        expect(handle.message.error?.name).toBe("APIError")
+        expect(handle.message.error?.data.statusCode).toBe(503)
+        expect(handle.message.error?.data.isRetryable).toBe(true)
+        expect(stored.info.role).toBe("assistant")
+        if (stored.info.role === "assistant") {
+          expect(stored.info.error?.name).toBe("APIError")
+          expect(stored.info.error?.data.statusCode).toBe(503)
+          expect(stored.info.error?.data.isRetryable).toBe(true)
+        }
+        expect(state).toMatchObject({ type: "idle" })
+      }),
+    { git: true, config: (url) => providerCfg(url) },
+  ),
+)
+
+it.live("session.processor effect tests do not retain stale errors during an active retry", () =>
+  provideTmpdirServer(
+    ({ dir, llm }) =>
+      Effect.gen(function* () {
+        const { processors, session, provider } = yield* boot()
+        const sts = yield* SessionStatus.Service
+
+        yield* llm.error(503, { error: "retry first" })
+        yield* llm.hang
+
+        const chat = yield* session.create({})
+        const parent = yield* user(chat.id, "abort active retry")
+        const msg = yield* assistant(chat.id, parent.id, path.resolve(dir))
+        const mdl = yield* provider.getModel(ref.providerID, ref.modelID)
+        const handle = yield* processors.create({
+          assistantMessage: msg,
+          sessionID: chat.id,
+          model: mdl,
+        })
+
+        const run = yield* handle
+          .process({
+            user: {
+              id: parent.id,
+              sessionID: chat.id,
+              role: "user",
+              time: parent.time,
+              agent: parent.agent,
+              model: { providerID: ref.providerID, modelID: ref.modelID },
+            } satisfies MessageV2.User,
+            sessionID: chat.id,
+            model: mdl,
+            agent: agent(),
+            system: [],
+            messages: [{ role: "user", content: "abort active retry" }],
+            tools: {},
+          })
+          .pipe(Effect.forkChild)
+
+        // The second hit proves the first backoff ended and the next provider
+        // attempt is active. Its stale 503 must no longer own interruption.
+        yield* llm.wait(2)
+        yield* Fiber.interrupt(run)
+
+        const exit = yield* Fiber.await(run)
+        const stored = MessageV2.get({ sessionID: chat.id, messageID: msg.id })
+        const state = yield* sts.get(chat.id)
+
+        expect(Exit.isFailure(exit)).toBe(true)
+        if (Exit.isFailure(exit)) {
+          expect(Cause.hasInterruptsOnly(exit.cause)).toBe(true)
+        }
+        expect(yield* llm.calls).toBe(2)
+        expect(handle.message.error?.name).toBe("MessageAbortedError")
+        expect(stored.info.role).toBe("assistant")
+        if (stored.info.role === "assistant") {
+          expect(stored.info.error?.name).toBe("MessageAbortedError")
+        }
+        expect(state).toMatchObject({ type: "idle" })
       }),
     { git: true, config: (url) => providerCfg(url) },
   ),
