@@ -309,8 +309,9 @@ class OpenCodeCandidateSession:
                 timeout=self.turn_timeout_seconds,
             )
             resp.raise_for_status()
-        except httpx.TimeoutException as exc:
-            raise RetryableCaseError(f"OpenCode turn timed out: {exc}") from exc
+        except (httpx.TimeoutException, httpx.RemoteProtocolError, httpx.ReadError, httpx.ConnectError) as exc:
+            tail = log_tail(self._log_path, max_bytes=1200) if self._log_path else ""
+            raise RetryableCaseError(f"OpenCode server disconnected or timed out: {exc} | log={tail}") from exc
         except httpx.HTTPError as exc:
             low = str(exc).lower()
             if any(m in low for m in _TRANSIENT_MARKERS):

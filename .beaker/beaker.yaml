@@ -2,7 +2,7 @@
 # Safe to commit; never place secret values in this file.
 default_integration: opencode-multiverse
 config_defaults:
-  max_concurrency: 5
+  max_concurrency: 3
   extra:
     agent_model: openai:gpt-6-luna
     user_simulator_model: openai:gpt-6-luna
