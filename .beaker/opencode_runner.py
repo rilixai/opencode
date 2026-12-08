@@ -97,6 +97,7 @@ def _extract_opencode_calls(
         cache = tokens.get("cache") or {}
         in_tok = int(tokens.get("input", 0) or 0)
         out_tok = int(tokens.get("output", 0) or 0)
+        reasoning_tok = int(tokens.get("reasoning", 0) or 0)
         cache_read = int(cache.get("read", 0) or 0)
         cache_write = int(cache.get("write", 0) or 0)
 
@@ -118,7 +119,7 @@ def _extract_opencode_calls(
                     **({"finish": info.get("finish")} if info.get("finish") else {}),
                 },
                 input_tokens=in_tok + cache_read + cache_write,
-                output_tokens=out_tok,
+                output_tokens=out_tok + reasoning_tok,
                 cached_input_tokens=cache_read,
                 cache_write_input_tokens=cache_write,
                 tool_calls=tools,
