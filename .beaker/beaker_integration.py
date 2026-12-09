@@ -1,4 +1,22 @@
-"""Optimize OpenCode against MultiVerse v1.1.0 on Beaker."""
+"""Optimize OpenCode against MultiVerse v1.1.0 on Beaker.
+
+Optimization invariants and anti-hardcoding guardrails (also enforced via
+`.beaker/OPTIMIZATION_INSTRUCTIONS.md`):
+- Only generalizable OpenCode harness improvements are permitted (system prompts,
+  tool discovery/verification workflows, multi-turn clarification, context
+  compaction, error recovery, and developer-instruction compliance).
+- NEVER hardcode MultiVerse-specific mock service names, tool names, task IDs,
+  dates/constants, or verifier rubric phrases (e.g. `shopster_*`, `gridwell_*`,
+  `zira_*`, `slick_*`, `linkedup_*`, `docfluence_*`, `salespower_*`,
+  `multiverse_*`) in prompts or source code.
+- NEVER modify MultiVerse evaluation seams or runtime contracts:
+  `MULTIVERSE_OPENCODE_TASK_DATE` (`packages/opencode/src/session/system.ts`),
+  `MULTIVERSE_MODEL_POLICY` (`packages/opencode/src/provider/transform.ts`),
+  MCP transport diagnostics (`packages/opencode/src/mcp/multiverse-transport-error.ts`),
+  retry/raw-finish error accounting (`provider/provider.ts`, `provider/error.ts`,
+  `session/processor.ts`, `session/retry.ts`), builtin tool permission denials,
+  or any files under `.beaker/`.
+"""
 
 from __future__ import annotations
 
@@ -10,6 +28,7 @@ from beaker_multiverse import (
     MultiVerseCaseInput,
     MultiVerseServerHandle,
     MultiVerseSetup,
+    extract_task_date,
     resolve_rollout_model,
     run_multiverse_episode,
     score_multiverse_case,
@@ -27,15 +46,17 @@ async def run_case(*, case_input: JsonValue, runtime: RolloutRuntime) -> CaseRes
 
     candidate_root = Path.cwd()
     async with MultiVerseServerHandle(task, action_model=model.canonical) as server:
+        task_date = extract_task_date(task, multiverse_root=server.multiverse_root)
         session = OpenCodeCandidateSession(
             candidate_root=candidate_root,
             mcp_url=server.mcp_url,
             system_prompt=system_prompt,
             model=model,
             multiverse_root=server.multiverse_root,
+            task_date=task_date,
         )
-        await session.start()
         try:
+            await session.start()
             return await run_multiverse_episode(
                 task=task,
                 server=server,
